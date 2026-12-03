@@ -7,6 +7,7 @@
 #include <ntddk.h>
 #include "AegisDriverProtocol.h"
 #include "EventQueue.h"
+#include "ProcessKey.h"
 #include "Modules.h"
 
 static BOOLEAN g_Registered = FALSE;
@@ -17,12 +18,18 @@ ProcessNotify(_Inout_ PEPROCESS Process, _In_ HANDLE ProcessId,
 {
     AEGIS_PROCESS_EVENT ev;
 
-    UNREFERENCED_PARAMETER(Process);
+    /* The key is read from the PEPROCESS, which carries the same PID as the
+     * ProcessId parameter. */
+    UNREFERENCED_PARAMETER(ProcessId);
+
     RtlZeroMemory(&ev, sizeof(ev));
-    ev.ProcessId = (ULONG)(ULONG_PTR)ProcessId;
+    /* The PEPROCESS is already in hand, so the instance key costs no lookup.
+     * Exit events carry it too, which is what lets a server end the right run
+     * of a recycled PID. */
+    AegisSetProcessKey(&ev.Process, Process);
 
     if (CreateInfo == NULL) {
-        /* Process exit: only the PID is meaningful. */
+        /* Process exit: only the identity is meaningful. */
         AegisPublish(AegisEvtProcessExit, &ev, sizeof(ev));
         return;
     }
@@ -45,7 +52,7 @@ ProcessNotify(_Inout_ PEPROCESS Process, _In_ HANDLE ProcessId,
     }
 
     DbgPrint("[AegisMon] create pid=%lu ppid=%lu img=%ws\n",
-             ev.ProcessId, ev.ParentProcessId, ev.ImagePath);
+             ev.Process.ProcessId, ev.ParentProcessId, ev.ImagePath);
 
     AegisPublish(AegisEvtProcessCreate, &ev, sizeof(ev));
 }

@@ -2,8 +2,9 @@
  * Agent.c - AegisAgent.exe: reads the event stream from AegisMon and prints it.
  *
  * Pulls a packed buffer of events via IOCTL_AEGIS_GET_EVENTS, walks it by
- * header->Size, and prints one human-readable line per event. The pull loop is
- * the whole user side for now; a real sensor will dispatch these somewhere.
+ * header->Size, and hands each event to a sink. Printing is one sink; shipping
+ * to an analysis server will be another, which is why walking the stream and
+ * formatting it are separate functions rather than one switch.
  */
 #include <windows.h>
 #include <winioctl.h>
@@ -15,6 +16,10 @@
 #define IDLE_SLEEP_MS 200           /* nothing queued: back off before polling again */
 
 C_ASSERT(READ_BUFFER >= AEGIS_MAX_EVENT_SIZE);
+
+/* A consumer of one event. The stream walk knows nothing about what happens
+ * next, so adding a destination does not touch the parsing. */
+typedef void (*AEGIS_EVENT_SINK)(const AEGIS_EVENT_HEADER *evt);
 
 /* Render the event header's system-time stamp as local HH:MM:SS.mmm. */
 static void
@@ -34,6 +39,20 @@ FormatTimestamp(LARGE_INTEGER systemTime, char *out, size_t cap)
     }
 }
 
+static const char *
+FileActionName(unsigned char action)
+{
+    switch (action) {
+    case AegisFileCreated:     return "CREATE ";
+    case AegisFileOverwritten: return "OVERWRT";
+    case AegisFileWritten:     return "WRITE  ";
+    case AegisFileRenamed:     return "RENAME ";
+    case AegisFileDeleted:     return "DELETE ";
+    case AegisFileTruncated:   return "SETLEN ";
+    default:                   return "?      ";
+    }
+}
+
 static void
 PrintEvent(const AEGIS_EVENT_HEADER *evt)
 {
@@ -49,9 +68,12 @@ PrintEvent(const AEGIS_EVENT_HEADER *evt)
                     ts, evt->Size);
             break;
         }
-        printf("[%s] #%-5lu CREATE  pid=%-6lu ppid=%-6lu creator=%-6lu %.*ls%s\n",
-               ts, evt->Sequence, p->ProcessId, p->ParentProcessId,
-               p->CreatingProcessId, (int)p->ImagePathLength, p->ImagePath,
+        /* Only the display is abbreviated: the low half of the start key is
+         * enough to match two lines by eye, and the full value goes on the wire. */
+        printf("[%s] #%-5lu CREATE  pid=%-6lu ppid=%-6lu creator=%-6lu key=%08lx %.*ls%s\n",
+               ts, evt->Sequence, p->Process.ProcessId, p->ParentProcessId,
+               p->CreatingProcessId, (unsigned long)(p->Process.StartKey & 0xFFFFFFFFull),
+               (int)p->ImagePathLength, p->ImagePath,
                p->ImagePathExact ? "" : " [partial-name]");
         break;
     }
@@ -62,7 +84,9 @@ PrintEvent(const AEGIS_EVENT_HEADER *evt)
                     ts, evt->Size);
             break;
         }
-        printf("[%s] #%-5lu EXIT    pid=%-6lu\n", ts, evt->Sequence, p->ProcessId);
+        printf("[%s] #%-5lu EXIT    pid=%-6lu key=%08lx\n", ts, evt->Sequence,
+               p->Process.ProcessId,
+               (unsigned long)(p->Process.StartKey & 0xFFFFFFFFull));
         break;
     }
     case AegisEvtThreadCreate: {
@@ -103,10 +127,101 @@ PrintEvent(const AEGIS_EVENT_HEADER *evt)
                im->ImagePathExact ? "" : " [partial-name]");
         break;
     }
+    case AegisEvtFileOp: {
+        const AEGIS_FILE_EVENT *f = (const AEGIS_FILE_EVENT *)(evt + 1);
+        if (evt->Size < sizeof(*evt) + sizeof(*f) ||
+            f->PathLength >= AEGIS_MAX_PATH || f->TargetLength >= AEGIS_MAX_PATH) {
+            fprintf(stderr, "[%s] malformed file event (%u bytes)\n", ts, evt->Size);
+            break;
+        }
+        printf("[%s] #%-5lu FILE    %s pid=%-6lu key=%08lx %.*ls%s",
+               ts, evt->Sequence, FileActionName(f->Action), f->Process.ProcessId,
+               (unsigned long)(f->Process.StartKey & 0xFFFFFFFFull),
+               (int)f->PathLength, f->Path,
+               f->PathExact ? "" : " [partial-name]");
+        if (f->Action == AegisFileRenamed && f->TargetLength != 0) {
+            printf("  ->  %.*ls%s", (int)f->TargetLength, f->Target,
+                   f->TargetExact ? "" : " [leaf-only]");
+        } else if (f->Action == AegisFileTruncated) {
+            printf("  =%llu", f->Length);
+        } else if (f->Action == AegisFileWritten) {
+            /* A negative offset is the append sentinel, not a position. */
+            if (f->Offset < 0) {
+                printf("  @append+%llu", f->Length);
+            } else {
+                printf("  @%lld+%llu", f->Offset, f->Length);
+            }
+        }
+        printf("\n");
+        break;
+    }
+    case AegisEvtDropped: {
+        const AEGIS_DROP_EVENT *d = (const AEGIS_DROP_EVENT *)(evt + 1);
+        if (evt->Size < sizeof(*evt) + sizeof(*d)) {
+            fprintf(stderr, "[%s] malformed drop event (%u bytes)\n", ts, evt->Size);
+            break;
+        }
+        /* Not a warning about this agent being slow so much as a statement of
+         * what the stream no longer contains. */
+        fprintf(stderr, "[%s] #%-5lu DROPPED %lu events (#%lu..#%lu lost)\n",
+                ts, evt->Sequence, d->Count, d->FirstDropped, d->LastDropped);
+        break;
+    }
     default:
         printf("[%s] #%-5lu type=%u (%u bytes)\n", ts, evt->Sequence, evt->Type, evt->Size);
         break;
     }
+}
+
+/* Walk one packed batch. Each event starts with a header whose Size spans
+ * header + payload, so Size is also the stride to the next one. */
+static void
+WalkBatch(const unsigned char *buf, DWORD bytes, AEGIS_EVENT_SINK sink)
+{
+    DWORD off = 0;
+
+    while (off + sizeof(AEGIS_EVENT_HEADER) <= bytes) {
+        const AEGIS_EVENT_HEADER *evt = (const AEGIS_EVENT_HEADER *)(buf + off);
+        if (evt->Size < sizeof(AEGIS_EVENT_HEADER) || off + evt->Size > bytes) {
+            break;   /* malformed / truncated - stop walking this batch */
+        }
+        sink(evt);
+        off += evt->Size;
+    }
+}
+
+/* Confirm the driver speaks the contract this binary was compiled against. A
+ * mismatched stream is still well-formed - the agent would read the wrong bytes
+ * out of each payload and print plausible nonsense - so ask before parsing. */
+static BOOL
+CheckVersion(HANDLE h)
+{
+    AEGIS_VERSION_INFO ver = { 0 };
+    DWORD returned = 0;
+
+    if (!DeviceIoControl(h, IOCTL_AEGIS_GET_VERSION, NULL, 0,
+                         &ver, sizeof(ver), &returned, NULL) ||
+        returned < sizeof(ver)) {
+        fprintf(stderr, "Driver did not answer the version query (error %lu). "
+                        "It predates protocol %u.\n",
+                GetLastError(), AEGIS_PROTOCOL_VERSION);
+        return FALSE;
+    }
+
+    if (ver.Protocol != AEGIS_PROTOCOL_VERSION) {
+        fprintf(stderr, "Protocol mismatch: driver speaks %lu, agent speaks %u. "
+                        "Rebuild both from the same tree.\n",
+                ver.Protocol, AEGIS_PROTOCOL_VERSION);
+        return FALSE;
+    }
+
+    if (ver.LargestEvent > READ_BUFFER) {
+        fprintf(stderr, "Driver's largest event (%lu bytes) exceeds this agent's "
+                        "buffer (%u bytes).\n", ver.LargestEvent, READ_BUFFER);
+        return FALSE;
+    }
+
+    return TRUE;
 }
 
 int main(void)
@@ -120,13 +235,19 @@ int main(void)
         return 1;
     }
 
+    if (!CheckVersion(h)) {
+        CloseHandle(h);
+        return 1;
+    }
+
     unsigned char *buf = (unsigned char *)malloc(READ_BUFFER);
     if (buf == NULL) {
         CloseHandle(h);
         return 1;
     }
 
-    printf("AegisAgent: streaming process, thread, and image events. Ctrl+C to stop.\n");
+    printf("AegisAgent: streaming process, thread, image, and file events "
+           "(protocol %u). Ctrl+C to stop.\n", AEGIS_PROTOCOL_VERSION);
 
     for (;;) {
         DWORD returned = 0;
@@ -137,17 +258,7 @@ int main(void)
             break;
         }
 
-        /* Walk the packed batch. Each event starts with a header whose Size
-         * spans header + payload, so Size is also the stride to the next one. */
-        DWORD off = 0;
-        while (off + sizeof(AEGIS_EVENT_HEADER) <= returned) {
-            const AEGIS_EVENT_HEADER *evt = (const AEGIS_EVENT_HEADER *)(buf + off);
-            if (evt->Size < sizeof(AEGIS_EVENT_HEADER) || off + evt->Size > returned) {
-                break;   /* malformed / truncated - stop walking this batch */
-            }
-            PrintEvent(evt);
-            off += evt->Size;
-        }
+        WalkBatch(buf, returned, PrintEvent);
 
         if (returned == 0) {
             Sleep(IDLE_SLEEP_MS);   /* idle: nothing queued */

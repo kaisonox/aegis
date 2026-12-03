@@ -22,6 +22,13 @@ static KSPIN_LOCK g_Lock;
 static LONG       g_Count    = 0;
 static ULONG      g_Sequence = 0;
 
+/* Eviction bookkeeping, all touched only under g_Lock. The reader turns this
+ * into an AegisEvtDropped record and resets it, so a hole in the stream is
+ * stated rather than left for the server to infer from Sequence gaps. */
+static ULONG g_DropCount   = 0;
+static ULONG g_DropFirst   = 0;
+static ULONG g_DropLast    = 0;
+
 void
 AegisQueueInit(void)
 {
@@ -29,6 +36,9 @@ AegisQueueInit(void)
     KeInitializeSpinLock(&g_Lock);
     g_Count = 0;
     g_Sequence = 0;
+    g_DropCount = 0;
+    g_DropFirst = 0;
+    g_DropLast = 0;
 }
 
 void
@@ -45,6 +55,7 @@ AegisQueueDrain(void)
         InsertTailList(&local, RemoveHeadList(&g_Queue));
     }
     g_Count = 0;
+    g_DropCount = 0;
     KeReleaseSpinLock(&g_Lock, irql);
 
     while (!IsListEmpty(&local)) {
@@ -96,8 +107,17 @@ AegisPublish(unsigned short type, const void *payload, unsigned short payloadLen
     if (g_Count >= AEGIS_MAX_QUEUED) {
         /* Full: make room by dropping the oldest. A slow reader loses history,
          * never the newest activity, and the producer never blocks. */
+        PAEGIS_EVENT_HEADER lost;
+
         evicted = CONTAINING_RECORD(RemoveHeadList(&g_Queue), AEGIS_QUEUE_ENTRY, ListEntry);
         g_Count--;
+
+        lost = (PAEGIS_EVENT_HEADER)evicted->Data;
+        if (g_DropCount == 0) {
+            g_DropFirst = lost->Sequence;
+        }
+        g_DropLast = lost->Sequence;
+        g_DropCount++;
     }
     InsertTailList(&g_Queue, &entry->ListEntry);
     g_Count++;
@@ -116,25 +136,58 @@ AegisQueuePull(void *buffer, ULONG bufferLen)
     ULONG selected = 0;
     ULONG written = 0;
     KIRQL irql;
+    ULONG dropCount, dropFirst, dropLast;
 
     InitializeListHead(&local);
 
     /* Detach a complete batch while holding the lock. Copying and freeing can
      * then happen at the caller's IRQL without making producers spin. */
     KeAcquireSpinLock(&g_Lock, &irql);
+
+    /* Claim any eviction tally first, so the record we emit describes exactly
+     * the drops that happened before the events in this batch. */
+    dropCount = g_DropCount;
+    dropFirst = g_DropFirst;
+    dropLast  = g_DropLast;
+    g_DropCount = 0;
+
+    /* The caller guarantees room for one largest-event, so the drop record -
+     * far smaller than that - always fits ahead of the batch. */
+    if (dropCount != 0) {
+        written = sizeof(AEGIS_EVENT_HEADER) + sizeof(AEGIS_DROP_EVENT);
+    }
+
     while (!IsListEmpty(&g_Queue)) {
         PAEGIS_QUEUE_ENTRY e;
 
         /* Peek the head size; only dequeue if the whole event fits, so we never
          * hand the caller a half-event. The rest waits for the next pull. */
         e = CONTAINING_RECORD(g_Queue.Flink, AEGIS_QUEUE_ENTRY, ListEntry);
-        if (e->Bytes > bufferLen - selected) {
+        if (e->Bytes > bufferLen - written - selected) {
             break;
         }
         InsertTailList(&local, RemoveHeadList(&g_Queue));
         g_Count--;
         selected += e->Bytes;
     }
+
+    /* Numbered inside the lock like any other event, so the stream stays
+     * monotonic; FirstDropped/LastDropped describe the gap it stands in for. */
+    if (dropCount != 0) {
+        PAEGIS_EVENT_HEADER hdr = (PAEGIS_EVENT_HEADER)out;
+        PAEGIS_DROP_EVENT drop = (PAEGIS_DROP_EVENT)(hdr + 1);
+
+        hdr->Size = (USHORT)written;
+        hdr->Type = AegisEvtDropped;
+        hdr->Sequence = ++g_Sequence;
+        KeQuerySystemTime(&hdr->Timestamp);
+
+        drop->Count        = dropCount;
+        drop->FirstDropped = dropFirst;
+        drop->LastDropped  = dropLast;
+        drop->Reserved     = 0;
+    }
+
     KeReleaseSpinLock(&g_Lock, irql);
 
     while (!IsListEmpty(&local)) {

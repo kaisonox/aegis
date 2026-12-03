@@ -3,6 +3,10 @@
  *
  * Owns the device/symlink and IOCTL dispatch, initializes the event queue, and
  * starts/stops the monitor modules. Telemetry capture lives in driver/modules/*.
+ *
+ * This driver is also a file system minifilter, so DriverEntry interleaves with
+ * FltMgr: register the filter, build what its callbacks touch, start filtering
+ * last. Teardown is AegisUnloadAll, not DriverUnload.
  */
 #include <ntddk.h>
 #include <wdmsec.h>
@@ -22,9 +26,10 @@ static const GUID g_DeviceClassGuid = {
 };
 
 DRIVER_INITIALIZE DriverEntry;
-static DRIVER_UNLOAD AegisUnload;
 static DRIVER_DISPATCH AegisCreateClose;
 static DRIVER_DISPATCH AegisDeviceControl;
+
+static void AegisDeleteChannel(void);
 
 _Use_decl_annotations_
 static NTSTATUS
@@ -46,19 +51,39 @@ AegisDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     ULONG_PTR info = 0;
+    ULONG outLen = stack->Parameters.DeviceIoControl.OutputBufferLength;
 
     UNREFERENCED_PARAMETER(DeviceObject);
 
-    if (stack->Parameters.DeviceIoControl.IoControlCode == IOCTL_AEGIS_GET_EVENTS) {
+    switch (stack->Parameters.DeviceIoControl.IoControlCode) {
+    case IOCTL_AEGIS_GET_EVENTS:
         /* METHOD_BUFFERED: SystemBuffer is the one buffer the I/O manager copies
          * back to the caller, up to Information bytes. Drain whatever fits. */
-        ULONG outLen = stack->Parameters.DeviceIoControl.OutputBufferLength;
         if (outLen < AEGIS_MAX_EVENT_SIZE) {
             status = STATUS_BUFFER_TOO_SMALL;
         } else {
             info = AegisQueuePull(Irp->AssociatedIrp.SystemBuffer, outLen);
             status = STATUS_SUCCESS;
         }
+        break;
+
+    case IOCTL_AEGIS_GET_VERSION:
+        /* Payload layouts change as event sources are added. An agent built
+         * against a different contract would still parse a stream - wrongly -
+         * so it asks first and refuses rather than misreads. */
+        if (outLen < sizeof(AEGIS_VERSION_INFO)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            PAEGIS_VERSION_INFO ver = (PAEGIS_VERSION_INFO)Irp->AssociatedIrp.SystemBuffer;
+            ver->Protocol     = AEGIS_PROTOCOL_VERSION;
+            ver->LargestEvent = (ULONG)AEGIS_MAX_EVENT_SIZE;
+            info = sizeof(*ver);
+            status = STATUS_SUCCESS;
+        }
+        break;
+
+    default:
+        break;
     }
 
     Irp->IoStatus.Status = status;
@@ -67,23 +92,33 @@ AegisDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     return status;
 }
 
-_Use_decl_annotations_
-static VOID
-AegisUnload(PDRIVER_OBJECT DriverObject)
+static void
+AegisDeleteChannel(void)
 {
-    UNREFERENCED_PARAMETER(DriverObject);
-
-    /* Stop producing first, then tear down the channel, then free the queue -
-     * reverse order of DriverEntry, so nothing is left publishing into freed state. */
-    ImageMonStop();
-    ThreadMonStop();
-    ProcessMonStop();
-
     IoDeleteSymbolicLink(&g_SymLink);
     if (g_DeviceObject != NULL) {
         IoDeleteDevice(g_DeviceObject);
         g_DeviceObject = NULL;
     }
+}
+
+/*
+ * The driver's one teardown path, called from FileMon's filter unload callback
+ * because FltRegisterFilter owns DriverUnload.
+ *
+ * Reverse order of DriverEntry: stop producing, close the channel, then free
+ * what the producers were writing into. FileMonStop drains in-flight filter
+ * callbacks before it returns, which is what makes the last step safe.
+ */
+void
+AegisUnloadAll(void)
+{
+    ImageMonStop();
+    ThreadMonStop();
+    ProcessMonStop();
+    FileMonStop();
+
+    AegisDeleteChannel();
 
     AegisQueueDrain();
     DbgPrint("[AegisMon] unloaded\n");
@@ -99,6 +134,16 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     AegisQueueInit();
 
+    /* Registered before the device exists: FltMgr validates the registration
+     * and reads our altitude from the registry here, so a bad install fails
+     * while there is still nothing to unwind. No callbacks arrive until
+     * FltStartFiltering below. */
+    status = FileMonRegister(DriverObject);
+    if (!NT_SUCCESS(status)) {
+        AegisQueueDrain();
+        return status;
+    }
+
     status = IoCreateDeviceSecure(DriverObject, 0, &g_DeviceName,
                                   FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN,
                                   FALSE, &SDDL_DEVOBJ_SYS_ALL_ADM_ALL,
@@ -106,6 +151,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
                                   &g_DeviceObject);
     if (!NT_SUCCESS(status)) {
         DbgPrint("[AegisMon] IoCreateDeviceSecure failed 0x%08X\n", status);
+        FileMonStop();
         AegisQueueDrain();
         return status;
     }
@@ -116,34 +162,42 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         DbgPrint("[AegisMon] IoCreateSymbolicLink failed 0x%08X\n", status);
         IoDeleteDevice(g_DeviceObject);
         g_DeviceObject = NULL;
+        FileMonStop();
         AegisQueueDrain();
         return status;
     }
 
-    /* The dispatch table is just function pointers indexed by IRP major code. */
+    /* The dispatch table is just function pointers indexed by IRP major code.
+     * Still ours after FltRegisterFilter: a minifilter never receives these. */
     DriverObject->MajorFunction[IRP_MJ_CREATE]         = AegisCreateClose;
     DriverObject->MajorFunction[IRP_MJ_CLOSE]          = AegisCreateClose;
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = AegisDeviceControl;
-    DriverObject->DriverUnload                         = AegisUnload;
+
+    /* No DriverUnload. FltMgr owns this driver's unload path now; teardown
+     * reaches AegisUnloadAll through FileMon's filter unload callback. */
 
     /* Start monitor modules. Each new source is one Start call here and its
-     * matching Stop in AegisUnload; the queue and IOCTL underneath never change. */
+     * matching Stop in AegisUnloadAll; the queue and IOCTL underneath never
+     * change. */
     status = ProcessMonStart();
     if (NT_SUCCESS(status)) { status = ThreadMonStart(); }
     if (NT_SUCCESS(status)) { status = ImageMonStart(); }
+
+    /* Last: everything a file callback touches now exists. */
+    if (NT_SUCCESS(status)) { status = FileMonStartFiltering(); }
+
     if (!NT_SUCCESS(status)) {
         /* Each Stop is a no-op unless that module registered, so unwinding all
-         * three is safe regardless of which one failed. */
+         * of them is safe regardless of which one failed. */
         ImageMonStop();
         ThreadMonStop();
         ProcessMonStop();
-        IoDeleteSymbolicLink(&g_SymLink);
-        IoDeleteDevice(g_DeviceObject);
-        g_DeviceObject = NULL;
+        FileMonStop();
+        AegisDeleteChannel();
         AegisQueueDrain();
         return status;
     }
 
-    DbgPrint("[AegisMon] loaded; monitoring process, thread, and image-load activity\n");
+    DbgPrint("[AegisMon] loaded; monitoring process, thread, image, and file activity\n");
     return STATUS_SUCCESS;
 }
