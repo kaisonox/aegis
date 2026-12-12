@@ -79,10 +79,12 @@ echo [build] linking driver...
 rem GsDriverEntry initializes the kernel security cookie before our DriverEntry;
 rem BufferOverflowFastFailK.lib supplies that wrapper and the /GS runtime.
 rem fltMgr.lib supplies the FltXxx entry points FileMon calls.
+rem fwpkclnt.lib supplies the FwpsXxx/FwpmXxx entry points NetMon calls, and
+rem uuid.lib the FWPM_LAYER_* GUIDs it names them by.
 link /nologo /DRIVER /SUBSYSTEM:NATIVE /ENTRY:GsDriverEntry ^
    /NODEFAULTLIB /INTEGRITYCHECK /DEBUG /MACHINE:X64 ^
    /LIBPATH:"%LIBKM%" /OUT:"%OUT%\AegisMon.sys" ^
-   !DRVOBJS! ntoskrnl.lib hal.lib wdmsec.lib fltMgr.lib BufferOverflowFastFailK.lib ^
+   !DRVOBJS! ntoskrnl.lib hal.lib wdmsec.lib fltMgr.lib fwpkclnt.lib uuid.lib BufferOverflowFastFailK.lib ^
    || (echo [build] driver link failed & goto :err)
 
 rem ---- agent: compile every .c under agent ------------------------------------

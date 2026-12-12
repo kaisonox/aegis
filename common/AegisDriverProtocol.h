@@ -17,8 +17,9 @@
  * The agent refuses a driver it does not understand rather than misreading
  * fields, which is the failure mode a silent layout change produces.
  *   1 - process, thread, image events (bare ProcessId)
- *   2 - process events carry AEGIS_PROCESS_KEY; file events added */
-#define AEGIS_PROTOCOL_VERSION 2
+ *   2 - process events carry AEGIS_PROCESS_KEY; file events added
+ *   3 - network connection events added */
+#define AEGIS_PROTOCOL_VERSION 3
 
 /* One device, three names:
  *   AEGIS_DEVICE_NAME   the kernel-internal object the driver creates
@@ -51,7 +52,7 @@ typedef enum _AEGIS_EVENT_TYPE {
     AegisEvtThreadExit    = 4,
     AegisEvtImageLoad     = 5,
     AegisEvtFileOp        = 6,
-    AegisEvtNetConn       = 7,   /* reserved - WFP callout */
+    AegisEvtNetConn       = 7,   /* see AEGIS_NET_EVENT                    */
     AegisEvtDropped       = 8,   /* the queue overflowed; see AEGIS_DROP_EVENT */
 } AEGIS_EVENT_TYPE;
 
@@ -174,6 +175,37 @@ typedef struct _AEGIS_FILE_EVENT {
     wchar_t          Path[AEGIS_MAX_PATH];
     wchar_t          Target[AEGIS_MAX_PATH];
 } AEGIS_FILE_EVENT, *PAEGIS_FILE_EVENT;
+
+/* Direction of a connection, as the layer that reported it sees it. */
+typedef enum _AEGIS_NET_DIRECTION {
+    AegisNetOutbound = 1,   /* ALE_AUTH_CONNECT: this machine connecting out  */
+    AegisNetInbound  = 2,   /* ALE_AUTH_RECV_ACCEPT: something connecting in  */
+} AEGIS_NET_DIRECTION;
+
+/*
+ * Payload for AegisEvtNetConn.
+ *
+ * Addresses are always in network byte order: 4 bytes used when Family is 4,
+ * all 16 when it is 6. WFP reports an IPv4 address as a host-order UINT32 and
+ * an IPv6 address as a byte array, so the driver converts the former rather
+ * than leave the agent to know which layer each event came from.
+ *
+ * KeyResolved says whether Process.StartKey is real. The classify callback is
+ * handed a PID and nothing else, so the key comes from the driver's own
+ * PID -> start key table; a process that started before the driver loaded and
+ * has not been resolved since reports KeyResolved 0 and StartKey 0.
+ */
+typedef struct _AEGIS_NET_EVENT {
+    AEGIS_PROCESS_KEY Process;
+    unsigned char  Direction;      /* one of AEGIS_NET_DIRECTION             */
+    unsigned char  Family;         /* 4 or 6                                  */
+    unsigned char  Protocol;       /* IPPROTO_TCP (6), IPPROTO_UDP (17), ...  */
+    unsigned char  KeyResolved;    /* 1 if Process.StartKey is meaningful     */
+    unsigned short LocalPort;      /* host order                              */
+    unsigned short RemotePort;
+    unsigned char  LocalAddress[16];
+    unsigned char  RemoteAddress[16];
+} AEGIS_NET_EVENT, *PAEGIS_NET_EVENT;
 
 /*
  * Payload for AegisEvtDropped: the queue filled and threw events away. A gap in

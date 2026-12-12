@@ -53,6 +53,37 @@ FileActionName(unsigned char action)
     }
 }
 
+static const char *
+ProtocolName(unsigned char protocol)
+{
+    switch (protocol) {
+    case 1:   return "icmp";
+    case 6:   return "tcp";
+    case 17:  return "udp";
+    case 58:  return "icmp6";
+    default:  return "ip";
+    }
+}
+
+/* Render an address the driver already put in network byte order. IPv6 is
+ * printed in full rather than with :: run compression - longer, but it never
+ * needs to be un-abbreviated before matching it against anything. */
+static void
+FormatAddress(const unsigned char *addr, unsigned char family, char *out, size_t cap)
+{
+    if (family == 4) {
+        _snprintf_s(out, cap, _TRUNCATE, "%u.%u.%u.%u",
+                    addr[0], addr[1], addr[2], addr[3]);
+    } else {
+        _snprintf_s(out, cap, _TRUNCATE,
+                    "%02x%02x:%02x%02x:%02x%02x:%02x%02x:"
+                    "%02x%02x:%02x%02x:%02x%02x:%02x%02x",
+                    addr[0], addr[1], addr[2],  addr[3],  addr[4],  addr[5],
+                    addr[6], addr[7], addr[8],  addr[9],  addr[10], addr[11],
+                    addr[12], addr[13], addr[14], addr[15]);
+    }
+}
+
 static void
 PrintEvent(const AEGIS_EVENT_HEADER *evt)
 {
@@ -155,6 +186,30 @@ PrintEvent(const AEGIS_EVENT_HEADER *evt)
         printf("\n");
         break;
     }
+    case AegisEvtNetConn: {
+        const AEGIS_NET_EVENT *n = (const AEGIS_NET_EVENT *)(evt + 1);
+        char local[48], remote[48];
+
+        if (evt->Size < sizeof(*evt) + sizeof(*n)) {
+            fprintf(stderr, "[%s] malformed net event (%u bytes)\n", ts, evt->Size);
+            break;
+        }
+
+        FormatAddress(n->LocalAddress,  n->Family, local,  sizeof(local));
+        FormatAddress(n->RemoteAddress, n->Family, remote, sizeof(remote));
+
+        /* Local first, then remote, whichever direction it is: the question
+         * asked of this data is almost always "who on this machine", and that
+         * is the local side. */
+        printf("[%s] #%-5lu NET     %-3s %-5s pid=%-6lu key=%08lx %s:%u -> %s:%u%s\n",
+               ts, evt->Sequence,
+               n->Direction == AegisNetOutbound ? "out" : "in",
+               ProtocolName(n->Protocol), n->Process.ProcessId,
+               (unsigned long)(n->Process.StartKey & 0xFFFFFFFFull),
+               local, n->LocalPort, remote, n->RemotePort,
+               n->KeyResolved ? "" : "  [pid-only]");
+        break;
+    }
     case AegisEvtDropped: {
         const AEGIS_DROP_EVENT *d = (const AEGIS_DROP_EVENT *)(evt + 1);
         if (evt->Size < sizeof(*evt) + sizeof(*d)) {
@@ -246,7 +301,7 @@ int main(void)
         return 1;
     }
 
-    printf("AegisAgent: streaming process, thread, image, and file events "
+    printf("AegisAgent: streaming process, thread, image, file, and network events "
            "(protocol %u). Ctrl+C to stop.\n", AEGIS_PROTOCOL_VERSION);
 
     for (;;) {

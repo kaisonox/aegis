@@ -4,14 +4,16 @@
  * Owns the device/symlink and IOCTL dispatch, initializes the event queue, and
  * starts/stops the monitor modules. Telemetry capture lives in driver/modules/*.
  *
- * This driver is also a file system minifilter, so DriverEntry interleaves with
- * FltMgr: register the filter, build what its callbacks touch, start filtering
- * last. Teardown is AegisUnloadAll, not DriverUnload.
+ * This driver is also a file system minifilter and a WFP callout, so DriverEntry
+ * interleaves with both: the filter registers before the device exists and the
+ * callouts after it, and neither starts classifying until everything they touch
+ * is built. Teardown is AegisUnloadAll, not DriverUnload.
  */
 #include <ntddk.h>
 #include <wdmsec.h>
 #include "AegisDriverProtocol.h"
 #include "EventQueue.h"
+#include "ProcessTable.h"
 #include "Modules.h"
 
 static PDEVICE_OBJECT g_DeviceObject = NULL;
@@ -116,11 +118,13 @@ AegisUnloadAll(void)
     ImageMonStop();
     ThreadMonStop();
     ProcessMonStop();
+    NetMonStop();
     FileMonStop();
 
     AegisDeleteChannel();
 
     AegisQueueDrain();
+    AegisProcessTableReset();
     DbgPrint("[AegisMon] unloaded\n");
 }
 
@@ -133,6 +137,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     UNREFERENCED_PARAMETER(RegistryPath);
 
     AegisQueueInit();
+    AegisProcessTableInit();
 
     /* Registered before the device exists: FltMgr validates the registration
      * and reads our altitude from the registry here, so a bad install fails
@@ -167,6 +172,16 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         return status;
     }
 
+    /* The callouts attach to the device object, so this is the earliest they can
+     * be registered. Still no classification: that needs NetMonStart. */
+    status = NetMonRegister(g_DeviceObject);
+    if (!NT_SUCCESS(status)) {
+        FileMonStop();
+        AegisDeleteChannel();
+        AegisQueueDrain();
+        return status;
+    }
+
     /* The dispatch table is just function pointers indexed by IRP major code.
      * Still ours after FltRegisterFilter: a minifilter never receives these. */
     DriverObject->MajorFunction[IRP_MJ_CREATE]         = AegisCreateClose;
@@ -183,6 +198,9 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     if (NT_SUCCESS(status)) { status = ThreadMonStart(); }
     if (NT_SUCCESS(status)) { status = ImageMonStart(); }
 
+    /* After ProcessMon on purpose: that is what fills the process table. */
+    if (NT_SUCCESS(status)) { status = NetMonStart(); }
+
     /* Last: everything a file callback touches now exists. */
     if (NT_SUCCESS(status)) { status = FileMonStartFiltering(); }
 
@@ -192,12 +210,13 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         ImageMonStop();
         ThreadMonStop();
         ProcessMonStop();
+        NetMonStop();
         FileMonStop();
         AegisDeleteChannel();
         AegisQueueDrain();
         return status;
     }
 
-    DbgPrint("[AegisMon] loaded; monitoring process, thread, image, and file activity\n");
+    DbgPrint("[AegisMon] loaded; monitoring process, thread, image, file, and network activity\n");
     return STATUS_SUCCESS;
 }

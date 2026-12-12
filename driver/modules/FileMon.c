@@ -23,6 +23,7 @@
 
 #include "AegisDriverProtocol.h"
 #include "EventQueue.h"
+#include "ProcessTable.h"
 #include "ProcessKey.h"
 #include "Modules.h"
 
@@ -93,6 +94,9 @@ AegisFillRequestor(_In_ PFLT_CALLBACK_DATA Data, _Out_ PAEGIS_PROCESS_KEY key,
 
     if (proc != NULL) {
         AegisSetProcessKey(key, proc);
+        /* Record the instance while a PEPROCESS is in hand, so a PID seen
+         * without one elsewhere can still be resolved. */
+        AegisProcessTableInsert(key);
     } else {
         /* No requestor to name: fall back to the current process and leave
          * StartKey zero rather than attach a key that may not belong to it. */

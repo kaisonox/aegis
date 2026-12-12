@@ -8,6 +8,7 @@
 #include "AegisDriverProtocol.h"
 #include "EventQueue.h"
 #include "ProcessKey.h"
+#include "ProcessTable.h"
 #include "Modules.h"
 
 static BOOLEAN g_Registered = FALSE;
@@ -29,10 +30,16 @@ ProcessNotify(_Inout_ PEPROCESS Process, _In_ HANDLE ProcessId,
     AegisSetProcessKey(&ev.Process, Process);
 
     if (CreateInfo == NULL) {
-        /* Process exit: only the identity is meaningful. */
+        /* Process exit: only the identity is meaningful. The table entry goes
+         * now, so a recycled PID cannot inherit this run's key. */
+        AegisProcessTableRemove(ev.Process.ProcessId);
         AegisPublish(AegisEvtProcessExit, &ev, sizeof(ev));
         return;
     }
+
+    /* Published and recorded: a callback that sees only a PID reads the key
+     * back out of the table. */
+    AegisProcessTableInsert(&ev.Process);
 
     ev.ParentProcessId   = (ULONG)(ULONG_PTR)CreateInfo->ParentProcessId;
     /* An explicit parent-process attribute can change ParentProcessId, but not
