@@ -1,21 +1,19 @@
 /*
  * Agent.c - AegisAgent.exe: reads the event stream from AegisMon and prints it.
  *
- * Pulls a packed buffer of events via IOCTL_AEGIS_GET_EVENTS, walks it by
- * header->Size, and hands each event to a sink. Printing is one sink; shipping
- * to an analysis server will be another, which is why walking the stream and
- * formatting it are separate functions rather than one switch.
+ * Maps the driver's event ring, reads records straight out of it, and hands
+ * each one to a sink. Printing is one sink; shipping to an analysis server will
+ * be another, which is why draining the ring and formatting an event are
+ * separate functions rather than one switch.
+ *
+ * With nothing to read it blocks in IOCTL_AEGIS_WAIT_EVENTS rather than polling,
+ * so an idle machine costs no wakeups and a busy one is never a sleep behind.
  */
 #include <windows.h>
 #include <winioctl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "AegisDriverProtocol.h"
-
-#define READ_BUFFER (64u * 1024u)   /* unsigned: matches DeviceIoControl's DWORD size arg */
-#define IDLE_SLEEP_MS 200           /* nothing queued: back off before polling again */
-
-C_ASSERT(READ_BUFFER >= AEGIS_MAX_EVENT_SIZE);
 
 /* A consumer of one event. The stream walk knows nothing about what happens
  * next, so adding a destination does not touch the parsing. */
@@ -210,38 +208,73 @@ PrintEvent(const AEGIS_EVENT_HEADER *evt)
                n->KeyResolved ? "" : "  [pid-only]");
         break;
     }
-    case AegisEvtDropped: {
-        const AEGIS_DROP_EVENT *d = (const AEGIS_DROP_EVENT *)(evt + 1);
-        if (evt->Size < sizeof(*evt) + sizeof(*d)) {
-            fprintf(stderr, "[%s] malformed drop event (%u bytes)\n", ts, evt->Size);
-            break;
-        }
-        /* Not a warning about this agent being slow so much as a statement of
-         * what the stream no longer contains. */
-        fprintf(stderr, "[%s] #%-5lu DROPPED %lu events (#%lu..#%lu lost)\n",
-                ts, evt->Sequence, d->Count, d->FirstDropped, d->LastDropped);
-        break;
-    }
     default:
         printf("[%s] #%-5lu type=%u (%u bytes)\n", ts, evt->Sequence, evt->Type, evt->Size);
         break;
     }
 }
 
-/* Walk one packed batch. Each event starts with a header whose Size spans
- * header + payload, so Size is also the stride to the next one. */
-static void
-WalkBatch(const unsigned char *buf, DWORD bytes, AEGIS_EVENT_SINK sink)
+/*
+ * Drain the ring; returns how many records were handled.
+ *
+ * The reader's half of the commit protocol is three rules. Never look past
+ * Producer, because those bytes belong to nobody yet. Stop at a Size of zero,
+ * which is a record the driver has reserved but not finished. And put a zero
+ * back once a record has been read, so the slot reads as unfinished again on
+ * the next lap - without that, a reader could mistake last lap's Size for this
+ * lap's, in the window between a producer claiming the slot and filling it.
+ */
+static unsigned long
+DrainRing(volatile AEGIS_RING_HEADER *ring, unsigned char *data, AEGIS_EVENT_SINK sink)
 {
-    DWORD off = 0;
+    unsigned long long consumer = ring->Consumer;
+    unsigned long long producer = ring->Producer;
+    const unsigned long mask = ring->DataSize - 1;
+    unsigned long handled = 0;
 
-    while (off + sizeof(AEGIS_EVENT_HEADER) <= bytes) {
-        const AEGIS_EVENT_HEADER *evt = (const AEGIS_EVENT_HEADER *)(buf + off);
-        if (evt->Size < sizeof(AEGIS_EVENT_HEADER) || off + evt->Size > bytes) {
-            break;   /* malformed / truncated - stop walking this batch */
+    MemoryBarrier();
+
+    while (consumer < producer) {
+        AEGIS_EVENT_HEADER *evt = (AEGIS_EVENT_HEADER *)(data + (consumer & mask));
+        unsigned short size = *(volatile unsigned short *)&evt->Size;
+
+        if (size == 0) {
+            break;
         }
-        sink(evt);
-        off += evt->Size;
+        if (size < sizeof(*evt)) {
+            fprintf(stderr, "ring corrupt: record of %u bytes at %llu\n", size, consumer);
+            break;
+        }
+
+        /* Size was read before the payload, so make sure the compiler and the
+         * CPU agree on that order before anything is parsed. */
+        MemoryBarrier();
+
+        if (evt->Type != AegisEvtPadding) {
+            sink(evt);
+            handled++;
+        }
+
+        *(volatile unsigned short *)&evt->Size = 0;
+        consumer += size;
+    }
+
+    MemoryBarrier();
+    ring->Consumer = consumer;
+    return handled;
+}
+
+/* Report what the ring had no room for. The driver cannot write an event saying
+ * so - there was no room - so the count lives in the header instead. */
+static void
+ReportDrops(volatile AEGIS_RING_HEADER *ring, unsigned long *seen)
+{
+    unsigned long dropped = ring->Dropped;
+
+    if (dropped != *seen) {
+        fprintf(stderr, "DROPPED %lu events so far (#%lu..#%lu)\n",
+                dropped, ring->DroppedFirst, ring->DroppedLast);
+        *seen = dropped;
     }
 }
 
@@ -270,13 +303,44 @@ CheckVersion(HANDLE h)
         return FALSE;
     }
 
-    if (ver.LargestEvent > READ_BUFFER) {
-        fprintf(stderr, "Driver's largest event (%lu bytes) exceeds this agent's "
-                        "buffer (%u bytes).\n", ver.LargestEvent, READ_BUFFER);
-        return FALSE;
+    return TRUE;
+}
+
+/*
+ * Map the ring and check it is the shape this binary expects.
+ *
+ * The pointer comes back from the driver, so everything derived from it is
+ * checked once here rather than trusted on every record: a DataSize that is not
+ * a power of two would make the mask wrong, and a HeaderSize that does not
+ * cover the header would put records on top of it.
+ */
+static unsigned char *
+MapRing(HANDLE h, volatile AEGIS_RING_HEADER **outRing)
+{
+    AEGIS_RING_INFO info = { 0 };
+    DWORD returned = 0;
+    volatile AEGIS_RING_HEADER *ring;
+
+    if (!DeviceIoControl(h, IOCTL_AEGIS_MAP_RING, NULL, 0,
+                         &info, sizeof(info), &returned, NULL) ||
+        returned < sizeof(info) || info.Address == 0) {
+        fprintf(stderr, "Could not map the event ring (error %lu). "
+                        "Another agent may already hold it.\n", GetLastError());
+        return NULL;
     }
 
-    return TRUE;
+    ring = (volatile AEGIS_RING_HEADER *)(ULONG_PTR)info.Address;
+
+    if (ring->Magic != AEGIS_RING_MAGIC ||
+        ring->HeaderSize < sizeof(AEGIS_RING_HEADER) ||
+        ring->DataSize == 0 || (ring->DataSize & (ring->DataSize - 1)) != 0 ||
+        info.TotalSize < ring->HeaderSize + ring->DataSize) {
+        fprintf(stderr, "Event ring header is not what this agent expects.\n");
+        return NULL;
+    }
+
+    *outRing = ring;
+    return (unsigned char *)(ULONG_PTR)info.Address + ring->HeaderSize;
 }
 
 int main(void)
@@ -295,32 +359,36 @@ int main(void)
         return 1;
     }
 
-    unsigned char *buf = (unsigned char *)malloc(READ_BUFFER);
-    if (buf == NULL) {
+    volatile AEGIS_RING_HEADER *ring = NULL;
+    unsigned char *data = MapRing(h, &ring);
+    unsigned long dropsSeen = 0;
+
+    if (data == NULL) {
         CloseHandle(h);
         return 1;
     }
 
     printf("AegisAgent: streaming process, thread, image, file, and network events "
-           "(protocol %u). Ctrl+C to stop.\n", AEGIS_PROTOCOL_VERSION);
+           "(protocol %u, %lu KiB ring). Ctrl+C to stop.\n",
+           AEGIS_PROTOCOL_VERSION, ring->DataSize / 1024u);
 
     for (;;) {
         DWORD returned = 0;
-        BOOL ok = DeviceIoControl(h, IOCTL_AEGIS_GET_EVENTS, NULL, 0,
-                                  buf, READ_BUFFER, &returned, NULL);
-        if (!ok) {
-            fprintf(stderr, "DeviceIoControl failed (error %lu)\n", GetLastError());
-            break;
+
+        if (DrainRing(ring, data, PrintEvent) == 0) {
+            /* Drain first, then wait. The driver answers the wait immediately
+             * if a record arrived in between, so this order cannot sleep
+             * through one. */
+            if (!DeviceIoControl(h, IOCTL_AEGIS_WAIT_EVENTS, NULL, 0, NULL, 0,
+                                 &returned, NULL)) {
+                fprintf(stderr, "Wait failed (error %lu)\n", GetLastError());
+                break;
+            }
         }
 
-        WalkBatch(buf, returned, PrintEvent);
-
-        if (returned == 0) {
-            Sleep(IDLE_SLEEP_MS);   /* idle: nothing queued */
-        }
+        ReportDrops(ring, &dropsSeen);
     }
 
-    free(buf);
-    CloseHandle(h);
+    CloseHandle(h);   /* cleanup unmaps the ring */
     return 0;
 }

@@ -3,9 +3,9 @@
 A Windows kernel-mode EDR (Endpoint Detection & Response), built incrementally.
 It starts as the smallest thing that matters: a kernel driver and a user-mode
 agent that can **talk to each other**, then grows real eyes. The driver watches
-process, thread, image-load, file, and network activity from the kernel, queues
-each event, and the agent pulls a packed event stream over an IOCTL and prints
-it.
+process, thread, image-load, file, and network activity from the kernel, writes
+each event into a ring it shares with the agent, and the agent reads the records
+straight out of that memory.
 
 Process was the first source; thread and image-load slotted in behind the same
 queue and wire contract without touching the transport. File activity could
@@ -24,8 +24,8 @@ PID-to-start-key map to say which *run* of that PID it was.
 
 | Name | Kind | Output | Role |
 |------|------|--------|------|
-| **AegisMon** | kernel driver + minifilter + WFP callout | `AegisMon.sys` | Watches process/thread/image/file/network events, queues them, answers the IOCTL |
-| **AegisAgent** | user-mode agent | `AegisAgent.exe` | Checks the protocol version, pulls the event stream and prints it |
+| **AegisMon** | kernel driver + minifilter + WFP callout | `AegisMon.sys` | Watches process/thread/image/file/network events and publishes them into the shared ring |
+| **AegisAgent** | user-mode agent | `AegisAgent.exe` | Checks the protocol version, maps the ring, drains it and prints it |
 
 ## Layout
 
@@ -33,7 +33,7 @@ PID-to-start-key map to say which *run* of that PID it was.
 common/    AegisDriverProtocol.h  kernel⇄agent contract (event header + payloads)
 driver/
   core/    Driver.c               device + symlink, IRP dispatch, the IOCTL handlers
-           EventQueue.c           spinlock-guarded FIFO bridging the IRQL gap
+           EventRing.c            shared ring + the IRP that waits on it
            ProcessKey.h           fills AEGIS_PROCESS_KEY from a PEPROCESS
            ProcessTable.c         PID -> start key, readable at DISPATCH_LEVEL
   modules/ ProcessMon.c           process create/exit notify callback
@@ -88,7 +88,7 @@ fltmc filters
 Expected output (launch a few programs, touch some files, open a page):
 
 ```
-AegisAgent: streaming process, thread, image, file, and network events (protocol 3). Ctrl+C to stop.
+AegisAgent: streaming process, thread, image, file, and network events (protocol 4, 4096 KiB ring). Ctrl+C to stop.
 [18:42:07.391] #128   CREATE  pid=9240   ppid=6312   creator=6312   key=2f81a4c0 \Device\HarddiskVolume3\Windows\System32\notepad.exe
 [18:42:07.392] #129   IMAGE   pid=9240   base=0x00007ff6a1230000 \Device\HarddiskVolume3\Windows\System32\notepad.exe
 [18:42:07.394] #130   THREAD  pid=9240   tid=9244   creator=6312     [remote]
@@ -113,3 +113,33 @@ has not touched a file since, is not in it yet.
 The callouts are inspection-only. ALE_AUTH is a terminating layer, so the same
 callback could return `FWP_ACTION_BLOCK` and drop the connection; that is where
 a response path would attach, and Aegis deliberately only watches.
+
+## The event ring
+
+Events do not travel in an IOCTL buffer. The driver allocates one 4 MiB region
+of non-paged memory, describes it with an MDL, and maps it into the agent, which
+reads records out of it directly — nothing is copied on the way to user mode.
+
+Publishing is lock-free: a producer claims a byte range with one interlocked add
+and commits the record by writing its `Size` last, so several CPUs can be
+mid-write at once and the reader simply stops at the first record that is not
+finished yet. The price is that **records are ordered by commit, not by
+sequence** — two events can appear with their `Sequence` numbers the wrong way
+round, and a server that cares about order has to sort by it rather than trust
+arrival.
+
+An agent with nothing to read blocks in `IOCTL_AEGIS_WAIT_EVENTS` instead of
+polling; the driver holds that IRP and completes it on the next commit. Idle
+costs no wakeups.
+
+Drops are counted in the ring header rather than reported as an event, because
+the moment there is no room for an event is exactly the moment there is no room
+for a record saying so:
+
+```
+DROPPED 662 events so far (#10456..#11139)
+```
+
+One consequence worth knowing: **unloading is refused while the ring is mapped**
+(`fltmc unload` returns `0x801f0010`), because the memory the driver would free
+is still mapped into the agent. Stop `AegisAgent.exe` first.

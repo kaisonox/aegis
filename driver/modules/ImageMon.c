@@ -8,7 +8,7 @@
  */
 #include <ntddk.h>
 #include "AegisDriverProtocol.h"
-#include "EventQueue.h"
+#include "EventRing.h"
 #include "Modules.h"
 
 static BOOLEAN g_Registered = FALSE;

@@ -28,7 +28,7 @@
 #pragma warning(pop)
 
 #include "AegisDriverProtocol.h"
-#include "EventQueue.h"
+#include "EventRing.h"
 #include "ProcessTable.h"
 #include "Modules.h"
 

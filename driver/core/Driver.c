@@ -12,7 +12,7 @@
 #include <ntddk.h>
 #include <wdmsec.h>
 #include "AegisDriverProtocol.h"
-#include "EventQueue.h"
+#include "EventRing.h"
 #include "ProcessTable.h"
 #include "Modules.h"
 
@@ -29,6 +29,7 @@ static const GUID g_DeviceClassGuid = {
 
 DRIVER_INITIALIZE DriverEntry;
 static DRIVER_DISPATCH AegisCreateClose;
+static DRIVER_DISPATCH AegisCleanup;
 static DRIVER_DISPATCH AegisDeviceControl;
 
 static void AegisDeleteChannel(void);
@@ -40,6 +41,26 @@ AegisCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     UNREFERENCED_PARAMETER(DeviceObject);
     /* One handler for both IRP_MJ_CREATE and IRP_MJ_CLOSE. We keep no per-handle
      * state, so the correct minimum is to complete the IRP successfully. */
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
+}
+
+/*
+ * IRP_MJ_CLEANUP: the last handle reference is going away, and it arrives in the
+ * process holding it - which is where the ring mapping has to be released, and
+ * the only place a held IRP can still be completed.
+ */
+_Use_decl_annotations_
+static NTSTATUS
+AegisCleanup(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+
+    AegisRingCancelAllWaiters();
+    AegisRingUnmap(IoGetCurrentIrpStackLocation(Irp)->FileObject);
+
     Irp->IoStatus.Status = STATUS_SUCCESS;
     Irp->IoStatus.Information = 0;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -58,14 +79,23 @@ AegisDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     UNREFERENCED_PARAMETER(DeviceObject);
 
     switch (stack->Parameters.DeviceIoControl.IoControlCode) {
-    case IOCTL_AEGIS_GET_EVENTS:
-        /* METHOD_BUFFERED: SystemBuffer is the one buffer the I/O manager copies
-         * back to the caller, up to Information bytes. Drain whatever fits. */
-        if (outLen < AEGIS_MAX_EVENT_SIZE) {
+    case IOCTL_AEGIS_MAP_RING:
+        if (outLen < sizeof(AEGIS_RING_INFO)) {
             status = STATUS_BUFFER_TOO_SMALL;
         } else {
-            info = AegisQueuePull(Irp->AssociatedIrp.SystemBuffer, outLen);
-            status = STATUS_SUCCESS;
+            status = AegisRingMap(stack->FileObject,
+                                  (PAEGIS_RING_INFO)Irp->AssociatedIrp.SystemBuffer);
+            info = NT_SUCCESS(status) ? sizeof(AEGIS_RING_INFO) : 0;
+        }
+        break;
+
+    case IOCTL_AEGIS_WAIT_EVENTS:
+        status = AegisRingWait(Irp);
+        if (status == STATUS_PENDING) {
+            /* The IRP belongs to the ring now: the next commit, a cancel, or
+             * cleanup will complete it. Returning without touching it further
+             * is the whole point of having marked it pending. */
+            return STATUS_PENDING;
         }
         break;
 
@@ -123,7 +153,7 @@ AegisUnloadAll(void)
 
     AegisDeleteChannel();
 
-    AegisQueueDrain();
+    AegisRingTeardown();
     AegisProcessTableReset();
     DbgPrint("[AegisMon] unloaded\n");
 }
@@ -136,7 +166,11 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     UNREFERENCED_PARAMETER(RegistryPath);
 
-    AegisQueueInit();
+    status = AegisRingInit();
+    if (!NT_SUCCESS(status)) {
+        DbgPrint("[AegisMon] event ring allocation failed 0x%08X\n", status);
+        return status;
+    }
     AegisProcessTableInit();
 
     /* Registered before the device exists: FltMgr validates the registration
@@ -145,7 +179,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      * FltStartFiltering below. */
     status = FileMonRegister(DriverObject);
     if (!NT_SUCCESS(status)) {
-        AegisQueueDrain();
+        AegisRingTeardown();
         return status;
     }
 
@@ -157,7 +191,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     if (!NT_SUCCESS(status)) {
         DbgPrint("[AegisMon] IoCreateDeviceSecure failed 0x%08X\n", status);
         FileMonStop();
-        AegisQueueDrain();
+        AegisRingTeardown();
         return status;
     }
 
@@ -168,7 +202,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         IoDeleteDevice(g_DeviceObject);
         g_DeviceObject = NULL;
         FileMonStop();
-        AegisQueueDrain();
+        AegisRingTeardown();
         return status;
     }
 
@@ -178,7 +212,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     if (!NT_SUCCESS(status)) {
         FileMonStop();
         AegisDeleteChannel();
-        AegisQueueDrain();
+        AegisRingTeardown();
         return status;
     }
 
@@ -186,6 +220,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
      * Still ours after FltRegisterFilter: a minifilter never receives these. */
     DriverObject->MajorFunction[IRP_MJ_CREATE]         = AegisCreateClose;
     DriverObject->MajorFunction[IRP_MJ_CLOSE]          = AegisCreateClose;
+    DriverObject->MajorFunction[IRP_MJ_CLEANUP]        = AegisCleanup;
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = AegisDeviceControl;
 
     /* No DriverUnload. FltMgr owns this driver's unload path now; teardown
@@ -213,7 +248,7 @@ DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         NetMonStop();
         FileMonStop();
         AegisDeleteChannel();
-        AegisQueueDrain();
+        AegisRingTeardown();
         return status;
     }
 

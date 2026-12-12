@@ -22,7 +22,7 @@
 #pragma warning(pop)
 
 #include "AegisDriverProtocol.h"
-#include "EventQueue.h"
+#include "EventRing.h"
 #include "ProcessTable.h"
 #include "ProcessKey.h"
 #include "Modules.h"
@@ -394,7 +394,13 @@ static const FLT_OPERATION_REGISTRATION g_Callbacks[] = {
 static NTSTATUS
 FileMonUnload(FLT_FILTER_UNLOAD_FLAGS Flags)
 {
-    UNREFERENCED_PARAMETER(Flags);
+    /* Refuse while the event ring is mapped: unloading frees memory a user
+     * process still has mapped, and only that process can release it. A
+     * mandatory unload cannot be refused, so this is as far as it goes. */
+    if (!FlagOn(Flags, FLTFL_FILTER_UNLOAD_MANDATORY) && AegisRingIsMapped()) {
+        DbgPrint("[AegisMon] unload refused: ring still mapped, stop the agent first\n");
+        return STATUS_FLT_DO_NOT_DETACH;
+    }
 
     AegisUnloadAll();
     return STATUS_SUCCESS;

@@ -18,8 +18,9 @@
  * fields, which is the failure mode a silent layout change produces.
  *   1 - process, thread, image events (bare ProcessId)
  *   2 - process events carry AEGIS_PROCESS_KEY; file events added
- *   3 - network connection events added */
-#define AEGIS_PROTOCOL_VERSION 3
+ *   3 - network connection events added
+ *   4 - events move through a shared ring instead of a copied batch */
+#define AEGIS_PROTOCOL_VERSION 4
 
 /* One device, three names:
  *   AEGIS_DEVICE_NAME   the kernel-internal object the driver creates
@@ -30,12 +31,18 @@
 #define AEGIS_SYMLINK_NAME   L"\\??\\AegisMon"
 #define AEGIS_USERMODE_PATH  "\\\\.\\AegisMon"
 
-/* Pull queued events (a packed stream) from the driver.
+/* Map the event ring into the caller's address space; returns AEGIS_RING_INFO.
+ * One mapping at a time, released when the handle is closed.
  * Device type FILE_DEVICE_UNKNOWN (not a literal 0x8000, which would shift into
  * the sign bit and make the control code a negative int). 0x800-0xFFF is the
  * vendor-defined function range. */
-#define IOCTL_AEGIS_GET_EVENTS \
-    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_READ_DATA)
+#define IOCTL_AEGIS_MAP_RING \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_READ_DATA)
+
+/* Block until the ring has something to read. Completes immediately if it
+ * already does, so a caller that drains first never misses a wakeup. */
+#define IOCTL_AEGIS_WAIT_EVENTS \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_READ_DATA)
 
 /* Report the driver's protocol version so the agent can refuse a mismatch
  * before it starts reinterpreting payload bytes. Returns AEGIS_VERSION_INFO. */
@@ -53,10 +60,53 @@ typedef enum _AEGIS_EVENT_TYPE {
     AegisEvtImageLoad     = 5,
     AegisEvtFileOp        = 6,
     AegisEvtNetConn       = 7,   /* see AEGIS_NET_EVENT                    */
-    AegisEvtDropped       = 8,   /* the queue overflowed; see AEGIS_DROP_EVENT */
+    AegisEvtDropped       = 8,   /* retired: drops are counted in the ring  */
+    AegisEvtPadding       = 9,   /* filler to the end of the ring; skip it  */
 } AEGIS_EVENT_TYPE;
 
 #pragma pack(push, 8)
+
+/*
+ * The shared event ring.
+ *
+ * The driver allocates one region of non-paged memory and maps it into the
+ * agent, which reads events out of it directly: this header sits at the base of
+ * the mapping, the records follow at HeaderSize.
+ *
+ * Producer and Consumer are byte counts that only ever increase, so the
+ * distance between them is how much is outstanding and neither wraps at an
+ * awkward moment; the position in the data area is the counter masked to
+ * DataSize, which is why DataSize is a power of two.
+ *
+ * A record is committed by writing its Size last. The reader must therefore
+ * treat Size 0 as "reserved but not finished yet" and stop, and must never read
+ * past Producer, where the bytes belong to nobody.
+ *
+ * Drops are counted here rather than reported as an event, because the moment
+ * there is no room for an event is exactly the moment there is no room for a
+ * record saying so.
+ */
+#define AEGIS_RING_MAGIC 0x47495241u   /* 'ARIG' */
+
+typedef struct _AEGIS_RING_HEADER {
+    unsigned long Magic;
+    unsigned long HeaderSize;     /* base to the first record            */
+    unsigned long DataSize;       /* power of two                        */
+    unsigned long Reserved;
+    volatile unsigned __int64 Producer;   /* bytes reserved, monotonic   */
+    volatile unsigned __int64 Consumer;   /* bytes consumed, monotonic   */
+    volatile unsigned long    Dropped;        /* events with no room     */
+    volatile unsigned long    DroppedFirst;   /* Sequence of the first   */
+    volatile unsigned long    DroppedLast;    /* Sequence of the latest  */
+    unsigned long             Reserved2;
+} AEGIS_RING_HEADER, *PAEGIS_RING_HEADER;
+
+/* Returned by IOCTL_AEGIS_MAP_RING. */
+typedef struct _AEGIS_RING_INFO {
+    unsigned __int64 Address;    /* user-mode base of the mapping */
+    unsigned long    TotalSize;  /* HeaderSize + DataSize          */
+    unsigned long    Reserved;
+} AEGIS_RING_INFO, *PAEGIS_RING_INFO;
 
 typedef struct _AEGIS_VERSION_INFO {
     unsigned long Protocol;      /* AEGIS_PROTOCOL_VERSION the driver was built with */
@@ -207,23 +257,10 @@ typedef struct _AEGIS_NET_EVENT {
     unsigned char  RemoteAddress[16];
 } AEGIS_NET_EVENT, *PAEGIS_NET_EVENT;
 
-/*
- * Payload for AegisEvtDropped: the queue filled and threw events away. A gap in
- * Sequence hints at that, but the agent cannot tell a dropped event from one
- * still queued, so the count and the lost range are stated outright.
- */
-typedef struct _AEGIS_DROP_EVENT {
-    unsigned long Count;        /* events discarded since the last report */
-    unsigned long FirstDropped; /* Sequence of the oldest one lost        */
-    unsigned long LastDropped;  /* Sequence of the newest one lost        */
-    unsigned long Reserved;
-} AEGIS_DROP_EVENT, *PAEGIS_DROP_EVENT;
-
 #pragma pack(pop)
 
-/* Largest event accepted by the current transport. Callers should provide at
- * least this much output space so the head event can always be consumed. The
- * payload term tracks whichever event type is widest as new ones are added. */
+/* Largest event the ring will accept. The payload term tracks whichever event
+ * type is widest as new ones are added. */
 #define AEGIS_MAX2(a, b) ((a) > (b) ? (a) : (b))
 
 #define AEGIS_LARGEST_PAYLOAD                       \
